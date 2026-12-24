@@ -1,0 +1,99 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:   # lets you press "Run workflow" by hand
+
+permissions:
+  contents: write      # lets the build publish the APK on the Releases page
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # full history, to find the newest uploaded zip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # A zip in the repo WINS over loose files. With several zips, the last one uploaded is used.
+      - name: Find the project (newest zip first)
+        shell: bash
+        run: |
+          zip=""
+          best=0
+          for z in *.zip *.ZIP; do
+            [ -f "$z" ] || continue
+            t=$(git log -1 --format=%ct -- "$z")
+            if [ "${t:-0}" -gt "$best" ]; then best=$t; zip=$z; fi
+          done
+          if [ -n "$zip" ]; then
+            echo "Using zip: $zip"
+            mkdir -p _proj
+            unzip -q "$zip" -d _proj
+            found=$(find _proj -name gradlew | head -n 1)
+            if [ -z "$found" ]; then echo "That zip has no project in it"; exit 1; fi
+            dir=$(dirname "$found")
+          elif [ -f gradlew ]; then
+            echo "No zip: using the files in the repo"
+            dir=.
+          else
+            echo "No project files and no zip found"; exit 1
+          fi
+          version=$(grep -oP 'versionName = "\K[^"]+' "$dir/app/build.gradle.kts")
+          echo "Building version $version" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+
+      # "shell: bash" turns on pipefail, so a failed build shows a RED cross.
+      - name: Build debug APK
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wickwatch-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+
+      # The APK as a plain file (not a zip): open the repo > Releases > "Wickwatch latest build" > download Wickwatch.apk
+      - name: Publish the APK on the Releases page
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" Wickwatch.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest Wickwatch.apk --target "$GITHUB_SHA" --title "Wickwatch $APP_VERSION (build $GITHUB_RUN_NUMBER)" --notes "Version $APP_VERSION, build number $GITHUB_RUN_NUMBER"
+
+      # If the build failed: put just the errors on the run's Summary page (easy to screenshot) ...
+      - name: Show the build errors
+        if: failure()
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR" 2>/dev/null || true
+          {
+            echo '### Build errors'
+            echo '```'
+            grep -E '^e: |error:|What went wrong' -A3 build.log 2>/dev/null | head -80 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ... and keep the full log as a download.
+      - name: Upload build log if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ env.PROJECT_DIR }}/build.log
+          
